@@ -161,10 +161,22 @@ def result_date_for_comparison(value, searched_at):
     return parse_calendar_date(label)
 
 
-def search_release(title, release_date, api_key):
+EXCLUDED_DOMAINS = (
+    "facebook.com", "fb.com", "instagram.com", "threads.net", "threads.com",
+    "x.com", "twitter.com", "t.co", "linkedin.com", "tiktok.com",
+    "youtube.com", "youtu.be", "reddit.com", "pinterest.com",
+    "eurekalert.org", "newswise.com", "prnewswire.com",
+    "businesswire.com", "globenewswire.com",
+)
+
+
+def search_release(title, release_date, api_key, original_url=""):
     response = GoogleSearch({
         "engine": "google",
         "q": title,
+        "gl": "us",
+        "hl": "en",
+        "device": "desktop",
         "api_key": api_key,
     }).get_dict()
     if response.get("error"):
@@ -179,17 +191,23 @@ def search_release(title, release_date, api_key):
     )
 
     rows = []
-    for result in response.get("organic_results", []):
+    seen = {original_url.split("#", 1)[0]}
+    first_page = response.get("organic_results", []) + response.get("top_stories", [])
+    for result in first_page:
+        url = publisher_url(result).split("#", 1)[0]
+        host = urlsplit(url).hostname or ""
+        if not host or url in seen:
+            continue
+        if any(host == domain or host.endswith("." + domain) for domain in EXCLUDED_DOMAINS):
+            continue
+        seen.add(url)
+
         displayed_date = result.get("date") or ""
         result_date = result_date_for_comparison(displayed_date, searched_at)
-        if release_date and result_date and result_date < release_date:
-            continue
-
-        url = publisher_url(result)
         rows.append({
             "Original Title": title,
             "Original Published Date": release_date.isoformat() if release_date else "",
-            "Media Outlet": result.get("source") or urlsplit(url).hostname or "",
+            "Media Outlet": result.get("source") or host,
             "Result Title": full_headline(result.get("title") or "", url),
             "Result Published Date": result_date.isoformat() if result_date else displayed_date,
             "URL": url,
@@ -216,11 +234,12 @@ def main():
         columns = {name.strip().lower(): name for name in reader.fieldnames or []}
         title_column = columns.get("title")
         date_column = columns.get("published date") or columns.get("date")
+        pr_url_column = columns.get("pr url")
         if title_column is None or date_column is None:
             st.error("The CSV needs a Title column and a Published Date or Date column.")
             return
         releases = [
-            (row[title_column].strip(), row.get(date_column))
+            (row[title_column].strip(), row.get(date_column), (row.get(pr_url_column) or "").strip())
             for row in reader
             if row.get(title_column) and row[title_column].strip()
         ]
@@ -236,12 +255,12 @@ def main():
         rows = []
         warnings = []
         progress = st.progress(0)
-        for index, (title, date_text) in enumerate(releases, start=1):
+        for index, (title, date_text, original_url) in enumerate(releases, start=1):
             release_date = parse_calendar_date(date_text)
             if release_date is None:
-                warnings.append(f"Missing or invalid release date for {title}. All results were kept.")
+                warnings.append(f"Missing or invalid release date for {title}.")
             try:
-                rows.extend(search_release(title, release_date, api_key))
+                rows.extend(search_release(title, release_date, api_key, original_url))
             except Exception:
                 warnings.append(f"Google search failed for {title} (search {index}).")
             progress.progress(index / len(releases))
