@@ -17,8 +17,13 @@ OUTPUT_COLUMNS = [
     "Media Outlet",
     "Result Title",
     "Result Published Date",
+    "Date Check",
     "URL",
+    "Search",
+    "Duplicate",
 ]
+SEARCH_ALL = "1. Title only"
+SEARCH_SCHOOL = "2. Title + School"
 RELATIVE_DATE = re.compile(
     r"(\d+)\s+(minute|hour|day|week)s?\s+ago", re.IGNORECASE
 )
@@ -32,6 +37,7 @@ RELATIVE_UNITS = {
 GOOGLE_HOST = re.compile(r"(?:www\.)?google\.(?:com|[a-z]{2}|(?:com|co)\.[a-z]{2})")
 TRUNCATED_TITLE = re.compile(r"(?:\.{3}|…)\s*$")
 PAGE_PLACEHOLDERS = {"access denied", "just a moment", "please wait", "verify you are human"}
+NO_RESULTS_ERROR = "hasn't returned any results"
 
 
 def publisher_url(result):
@@ -146,6 +152,8 @@ def parse_calendar_date(value):
 
 def result_date_for_comparison(value, searched_at):
     label = value.strip()
+    if not label:
+        return None
     relative = RELATIVE_DATE.fullmatch(label)
     if relative:
         amount, unit = relative.groups()
@@ -170,56 +178,111 @@ EXCLUDED_DOMAINS = (
 )
 
 
-def search_release(title, release_date, api_key, original_url=""):
-    response = GoogleSearch({
-        "engine": "google",
-        "q": title,
-        "gl": "us",
-        "hl": "en",
-        "device": "desktop",
-        "api_key": api_key,
-    }).get_dict()
-    if response.get("error"):
-        raise RuntimeError(response["error"])
-
-    created_at = (response.get("search_metadata") or {}).get("created_at")
-    timestamp = pd.to_datetime(created_at, errors="coerce", utc=True)
-    searched_at = (
-        datetime.now(TAIPEI)
-        if pd.isna(timestamp)
-        else timestamp.astimezone(TAIPEI)
-    )
-
+def search_release(query, title, release_date, api_key, original_url, pages,
+                   search_label, headline_cache):
+    """Run one search pass. Returns (rows, number_of_rows_dropped_for_being_too_early)."""
     rows = []
+    dropped = 0
     seen = {original_url.split("#", 1)[0]}
-    first_page = response.get("organic_results", []) + response.get("top_stories", [])
-    for result in first_page:
-        url = publisher_url(result).split("#", 1)[0]
-        host = urlsplit(url).hostname or ""
-        if not host or url in seen:
-            continue
-        if any(host == domain or host.endswith("." + domain) for domain in EXCLUDED_DOMAINS):
-            continue
-        seen.add(url)
 
-        displayed_date = result.get("date") or ""
-        result_date = result_date_for_comparison(displayed_date, searched_at)
-        rows.append({
-            "Original Title": title,
-            "Original Published Date": release_date.isoformat() if release_date else "",
-            "Media Outlet": result.get("source") or host,
-            "Result Title": full_headline(result.get("title") or "", url),
-            "Result Published Date": result_date.isoformat() if result_date else displayed_date,
-            "URL": url,
-        })
+    for page_number in range(pages):
+        params = {
+            "engine": "google",
+            "q": query,
+            "hl": "en",
+            "device": "desktop",
+            "api_key": api_key,
+            # No "gl" / country restriction -> not tied to the US.
+        }
+        if page_number:
+            params["start"] = page_number * 10
+        response = GoogleSearch(params).get_dict()
 
+        error = response.get("error")
+        if error:
+            if NO_RESULTS_ERROR in error.lower():
+                break
+            raise RuntimeError(error)
+
+        created_at = (response.get("search_metadata") or {}).get("created_at")
+        timestamp = pd.to_datetime(created_at, errors="coerce", utc=True)
+        searched_at = (
+            datetime.now(TAIPEI)
+            if pd.isna(timestamp)
+            else timestamp.astimezone(TAIPEI)
+        )
+
+        organic = response.get("organic_results", [])
+        results = list(organic)
+        if page_number == 0:
+            results += response.get("top_stories", [])
+
+        for result in results:
+            url = publisher_url(result).split("#", 1)[0]
+            host = urlsplit(url).hostname or ""
+            if not host or url in seen:
+                continue
+            if any(host == domain or host.endswith("." + domain) for domain in EXCLUDED_DOMAINS):
+                continue
+            seen.add(url)
+
+            displayed_date = result.get("date") or ""
+            result_date = result_date_for_comparison(displayed_date, searched_at)
+
+            # Drop anything published before the press release itself.
+            if release_date and result_date and result_date < release_date:
+                dropped += 1
+                continue
+
+            if url not in headline_cache:
+                headline_cache[url] = full_headline(result.get("title") or "", url)
+
+            rows.append({
+                "Original Title": title,
+                "Original Published Date": release_date.isoformat() if release_date else "",
+                "Media Outlet": result.get("source") or host,
+                "Result Title": headline_cache[url],
+                "Result Published Date": result_date.isoformat() if result_date else displayed_date,
+                "Date Check": "OK" if result_date and release_date else "Unverified",
+                "URL": url,
+                "Search": search_label,
+                "Duplicate": "",
+            })
+
+        if not organic:
+            break
+
+    return rows, dropped
+
+
+def mark_duplicates(rows):
+    """Flag URLs (per original title) that were returned by both searches."""
+    found_in = {}
+    for row in rows:
+        found_in.setdefault((row["Original Title"], row["URL"]), set()).add(row["Search"])
+    for row in rows:
+        if len(found_in[(row["Original Title"], row["URL"])]) > 1:
+            row["Duplicate"] = "Duplicate (in both searches)"
     return rows
+
+
+def highlight_duplicates(row):
+    style = "background-color: #fff3b0; color: #000000" if row["Duplicate"] else ""
+    return [style] * len(row)
 
 
 def main():
     st.set_page_config(page_title="Media Pickup Search", layout="wide")
     st.title("Media Pickup Search")
     api_key = st.sidebar.text_input("SerpApi key", type="password").strip()
+    school = st.sidebar.text_input(
+        "School name (optional)",
+        help="If filled in, a second search is run with the school name added to the title.",
+    ).strip()
+    pages = st.sidebar.number_input(
+        "Result pages per search", min_value=1, max_value=10, value=3,
+        help="Each page = 10 Google results = 1 SerpApi credit.",
+    )
     uploaded_file = st.file_uploader(
         "Upload a CSV with Title and Published Date (or Date)", type=["csv"]
     )
@@ -251,35 +314,64 @@ def main():
         st.info("The CSV has no press release titles.")
         return
 
+    passes = [(SEARCH_ALL, lambda t: t)]
+    if school:
+        passes.append((SEARCH_SCHOOL, lambda t: f"{t} {school}"))
+    total_searches = len(releases) * len(passes)
+    st.caption(
+        f"{len(releases)} titles × {len(passes)} search(es) × up to {pages} page(s) "
+        f"= up to {total_searches * pages} SerpApi credits."
+    )
+
     if st.button("Find media pickup", disabled=not api_key):
         rows = []
         warnings = []
+        dropped_total = 0
+        headline_cache = {}
         progress = st.progress(0)
-        for index, (title, date_text, original_url) in enumerate(releases, start=1):
+        done = 0
+        for title, date_text, original_url in releases:
             release_date = parse_calendar_date(date_text)
             if release_date is None:
-                warnings.append(f"Missing or invalid release date for {title}.")
-            try:
-                rows.extend(search_release(title, release_date, api_key, original_url))
-            except Exception:
-                warnings.append(f"Google search failed for {title} (search {index}).")
-            progress.progress(index / len(releases))
+                warnings.append(f"Missing or invalid release date for {title}; date filter skipped.")
+            for label, build_query in passes:
+                try:
+                    found, dropped = search_release(
+                        build_query(title), title, release_date, api_key,
+                        original_url, int(pages), label, headline_cache,
+                    )
+                    rows.extend(found)
+                    dropped_total += dropped
+                except Exception as exc:
+                    warnings.append(f"Search failed for {title} ({label}): {exc}")
+                done += 1
+                progress.progress(done / total_searches)
         progress.empty()
-        st.session_state["pickup_report"] = (file_bytes, rows, warnings)
+
+        rows = mark_duplicates(rows)
+        order = {title: i for i, (title, _, _) in enumerate(releases)}
+        rows.sort(key=lambda r: (order.get(r["Original Title"], 0), r["URL"], r["Search"]))
+        st.session_state["pickup_report"] = (file_bytes, rows, warnings, dropped_total)
 
     report = st.session_state.get("pickup_report")
     if report is None or report[0] != file_bytes:
         return
 
-    _, rows, warnings = report
+    _, rows, warnings, dropped_total = report
     for message in warnings:
         st.warning(message)
+    st.info(f"Removed {dropped_total} result(s) published before the press release date.")
     if not rows:
         st.info("No media results to display.")
         return
 
     results = pd.DataFrame(rows, columns=OUTPUT_COLUMNS)
-    st.dataframe(results, hide_index=True)
+    duplicate_count = results.loc[results["Duplicate"] != "", "URL"].nunique()
+    st.caption(
+        f"{len(results)} rows; {duplicate_count} URL(s) appear in both searches (highlighted). "
+        "'Unverified' = Google gave no exact date, so the date filter could not be applied."
+    )
+    st.dataframe(results.style.apply(highlight_duplicates, axis=1), hide_index=True)
     st.download_button(
         "Download media coverage CSV",
         data=results.to_csv(index=False).encode("utf-8-sig"),
